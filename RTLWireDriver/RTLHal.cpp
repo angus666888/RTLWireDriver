@@ -352,6 +352,57 @@ bool RTLHal::softReset(uint32_t timeoutMs) {
     return false;
 }
 
+void RTLHal::applyChipSpecificInit() {
+    if (fMacVersion == RTLMacVersion::MAC_VER_46 || fMacVersion == RTLMacVersion::MAC_VER_48) {
+        // Linux r8169 rtl_hw_start_8168h_1(): EPHY, FIFO watermarks, pause thresholds & MAC OCP
+        struct EphyEntry { uint16_t reg; uint16_t clearMask; uint16_t setBits; };
+        static constexpr EphyEntry kEphy8168H[] = {
+            { 0x1E, 0x0800, 0x0001 },
+            { 0x1D, 0x0000, 0x0800 },
+            { 0x05, 0xFFFF, 0x2089 },
+            { 0x06, 0xFFFF, 0x5881 },
+            { 0x04, 0xFFFF, 0x854A },
+            { 0x01, 0xFFFF, 0x068B }
+        };
+        for (const auto &e : kEphy8168H) {
+            uint16_t val = 0;
+            if (e.clearMask == 0xFFFFU) {
+                ephyWrite(e.reg, e.setBits);
+            } else if (ephyRead(e.reg, val)) {
+                ephyWrite(e.reg, static_cast<uint16_t>((val & ~e.clearMask) | e.setBits));
+            }
+        }
+
+        // Set FIFO sizes (tx_hi=0x08, tx_lo=0x10, rx_hi=0x02, rx_lo=0x06) & pause thresholds
+        eriWrite(0x0C8, RTLBits::EriMask0101, 0x00080002U);
+        eriWrite(0x0E8, RTLBits::EriMask0101, 0x00100006U);
+        eriWrite(0x0CC, RTLBits::EriMask0001, 0x00000038U);
+        eriWrite(0x0D0, RTLBits::EriMask0001, 0x00000048U);
+
+        // MAC OCP DMA & packet pacing registers for 8168H
+        macOcpWrite(0xC0B4, 0x000CU);
+        macOcpWrite(0xEB58, 0x0001U);
+        macOcpModify(0xE614, 0x0700U, 0x0200U);
+        macOcpModify(0xE63E, 0x0C00U, 0x0000U);
+        macOcpModify(0xE63E, 0x0030U, 0x0020U);
+        macOcpModify(0xEB6A, 0x00FFU, 0x0033U);
+        macOcpModify(0xEB50, 0x03E0U, 0x0040U);
+        macOcpModify(0xE056, 0x00F0U, 0x0030U);
+        macOcpWrite(0xE040, 0x1000U);
+        macOcpModify(0xEA1C, 0x0003U, 0x0001U);
+        macOcpModify(0xE0C0, 0x4F0FU, 0x4403U);
+        macOcpModify(0xE052, 0x0080U, 0x0068U);
+        macOcpModify(0xD430, 0x0FFFU, 0x047FU);
+    } else if (rtlHasMacOcp(fMacVersion) && !rtlIs8125Family(fMacVersion)) {
+        // 8168G / 8411B / 8168EP / 8168FP pause & FIFO thresholds
+        eriWrite(0x0C8, RTLBits::EriMask0101, 0x00080002U);
+        eriWrite(0x0E8, RTLBits::EriMask0101, 0x00100006U);
+        eriWrite(0x0CC, RTLBits::EriMask0001, 0x00000038U);
+        eriWrite(0x0D0, RTLBits::EriMask0001, 0x00000048U);
+        macOcpModify(0xC0B4, 0x0000U, 0x000CU);
+    }
+}
+
 void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uint32_t mtu) {
     unlockConfigRegs();
 
@@ -362,7 +413,13 @@ void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uin
                                            RTLBits::CPlus_PCIMulRW);
     write16(RTLReg::CPlusCmd, cpCmd);
 
-    // 2. Program 64-bit IOVA descriptor ring base addresses (High before Low)
+    // 2. Apply chip-specific EPHY / FIFO / OCP tuning (8168G/H/EP/FP)
+    applyChipSpecificInit();
+
+    // 3. Jumbo / RxMaxSize / MaxTxPacketSize
+    configureJumbo(mtu);
+
+    // 4. Program 64-bit IOVA descriptor ring base addresses (High before Low)
     write32(RTLReg::TxDescStartAddrHigh, static_cast<uint32_t>(txRingIova >> 32));
     write32(RTLReg::TxDescStartAddrLow,  static_cast<uint32_t>(txRingIova & 0xFFFFFFFFULL));
     write32(RTLReg::TxHDescStartAddrHigh, 0);
@@ -371,20 +428,29 @@ void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uin
     write32(RTLReg::RxDescAddrHigh, static_cast<uint32_t>(rxRingIova >> 32));
     write32(RTLReg::RxDescAddrLow,  static_cast<uint32_t>(rxRingIova & 0xFFFFFFFFULL));
 
-    // 3. TxConfig: standard interframe gap + unlimited DMA burst
+    // 5. Interrupt Coalescing & LTR
+    configureInterruptCoalescing();
+    enableLtr(fConfig.enableLTR);
+
+    lockConfigRegs();
+    pciCommit();
+
+    // 6. Enable CmdTxEnb | CmdRxEnb BEFORE programming TxConfig & RxConfig
+    //    (required on Realtek 8168B..H so DMA burst & accept masks latch properly).
+    startTxRx();
+
+    // 7. TxConfig: standard interframe gap + unlimited DMA burst
     uint32_t txCfg = RTLBits::TxIfgNormal | RTLBits::TxDmaUnlimited;
     if (rtlIs8125Family(fMacVersion)) {
         txCfg |= RTLBits::TxAutoFifo;
-        // Set Tx descriptor fetch number on 8125/8126 for high-speed throughput
         write8(RTLReg::TDFNR, 0x10U);
-        // Disable RSS multi-queue so all Rx frames land cleanly on Ring 0
         if (fMmioLength > RTLReg::RssCtrl_8125 + 4) {
             write32(RTLReg::RssCtrl_8125, 0x00000000U);
         }
     }
     write32(RTLReg::TxConfig, txCfg);
 
-    // 4. RxConfig: unlimited DMA burst + no FIFO threshold + unicast/broadcast/multicast
+    // 8. RxConfig: unlimited DMA burst + no FIFO threshold + unicast/broadcast/multicast
     uint32_t rxCfg = RTLBits::RxCfg_FifoThreshNone |
                      RTLBits::RxCfg_DmaUnlimited |
                      RTLBits::RxCfg_AcceptBroadcast |
@@ -394,15 +460,6 @@ void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uin
         rxCfg |= RTLBits::RxCfg_FetchMax | RTLBits::RxCfg_EarlyOff;
     }
     write32(RTLReg::RxConfig, rxCfg);
-
-    // 5. Jumbo / RxMaxSize / MaxTxPacketSize
-    configureJumbo(mtu);
-
-    // 6. Interrupt Coalescing & LTR
-    configureInterruptCoalescing();
-    enableLtr(fConfig.enableLTR);
-
-    lockConfigRegs();
     pciCommit();
 }
 
@@ -442,13 +499,13 @@ void RTLHal::configureJumbo(uint32_t mtu) {
 
 void RTLHal::configureInterruptCoalescing() {
     if (rtlIs8125Family(fMacVersion)) {
-        // 8125/8126 Interrupt Mitigation v2: balanced low-latency & low-CPU-wakeup coalescing
-        // (~50us timer + 8-frame threshold on Rx/Tx).
-        write16(RTLReg::IntMitiV2_0_Rx, 0x0048U);
-        write16(RTLReg::IntMitiV2_0_Tx, 0x0048U);
+        // 8125/8126 Interrupt Mitigation v2: low-latency coalescing
+        write16(RTLReg::IntMitiV2_0_Rx, 0x0024U);
+        write16(RTLReg::IntMitiV2_0_Tx, 0x0024U);
     } else {
-        // 8168/810x IntrMitigate (0xE2): Rx/Tx timer + frame count coalescing
-        write16(RTLReg::IntrMitigate, 0x5151U);
+        // 8168/810x: disable aggressive IntrMitigate (matches Linux r8169 default)
+        // so single-packet DHCP/ARP/ACK frames deliver immediately without stalling.
+        write16(RTLReg::IntrMitigate, 0x0000U);
     }
 }
 

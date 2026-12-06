@@ -21,7 +21,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
-#include <IOKit/network/IOBasicOutputQueue.h>
+#include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <net/if_media.h>
 

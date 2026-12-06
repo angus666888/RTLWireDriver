@@ -544,7 +544,7 @@ IOWorkLoop *RTLWireDriver::getWorkLoop() const {
 }
 
 IOOutputQueue *RTLWireDriver::createOutputQueue() {
-    return IOBasicOutputQueue::withTarget(this, RTLDmaRing::kTxDescCount);
+    return IOGatedOutputQueue::withTarget(this, getWorkLoop(), RTLDmaRing::kTxDescCount);
 }
 
 bool RTLWireDriver::configureInterface(IONetworkInterface *interface) {
@@ -639,9 +639,18 @@ UInt32 RTLWireDriver::outputPacket(mbuf_t m, void *param) {
         return kIOReturnOutputDropped;
     }
 
-    if (!fNetifEnabled || !fLinkUp || fCurrentPowerState != kRTLPowerStateOn) {
+    if (!fNetifEnabled || fCurrentPowerState != kRTLPowerStateOn) {
         freePacket(m);
         return kIOReturnOutputDropped;
+    }
+
+    if (!fLinkUp) {
+        if (fHal.isLinkUp()) {
+            updateLinkStatus();
+        } else {
+            freePacket(m);
+            return kIOReturnOutputDropped;
+        }
     }
 
     UInt32 csumDemand = 0;
@@ -891,9 +900,26 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
         return;
     }
 
-    const uint32_t status = __atomic_exchange_n(&self->fPendingIntrStatus, 0U, __ATOMIC_ACQ_REL);
-    if (status != 0) {
+    // Drain all pending events in a bounded loop so edge-triggered MSI never misses
+    // packets arriving between ackInterruptStatus() and unmasking IntrMask.
+    uint32_t status = __atomic_exchange_n(&self->fPendingIntrStatus, 0U, __ATOMIC_ACQ_REL);
+
+    for (uint32_t pass = 0; pass < 16U; ++pass) {
+        const uint32_t liveStatus = self->fHal.readInterruptStatus();
+        if (liveStatus != 0xFFFFFFFFU) {
+            status |= (liveStatus & self->fIntrMask);
+        }
+        if (status == 0) {
+            break;
+        }
+
         self->fHal.ackInterruptStatus(status);
+
+        if ((status & RTLBits::IntrSYSErr) != 0) {
+            RTL_ERR("PCIe system error interrupt (ISR=0x%08x)", status);
+            self->recoverHardware();
+            return;
+        }
 
         if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
                        RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
@@ -917,11 +943,7 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
             self->updateLinkStatus();
         }
 
-        if ((status & RTLBits::IntrSYSErr) != 0) {
-            RTL_ERR("PCIe system error interrupt (ISR=0x%08x)", status);
-            self->recoverHardware();
-            return;
-        }
+        status = 0;
     }
 
     if (self->fNetifEnabled && self->fCurrentPowerState == kRTLPowerStateOn) {
@@ -929,6 +951,15 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
             self->fHal.write32(RTLReg::IntrMask_8125, self->fIntrMask);
         } else {
             self->fHal.write16(RTLReg::IntrMask_8168, static_cast<uint16_t>(self->fIntrMask & 0xFFFFU));
+        }
+        self->fHal.pciCommit();
+
+        // Final ring sweep after unmasking to close any edge-triggered MSI race window
+        self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 32U);
+        if (self->fDmaRing.reclaimTx() > 0) {
+            if (IOOutputQueue *queue = self->getOutputQueue()) {
+                queue->service();
+            }
         }
     }
 }

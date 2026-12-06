@@ -62,6 +62,7 @@ public:
     void startTxRx();
 
     // DMA, Jumbo, Multicast, Coalescing & LTR Configuration
+    void applyChipSpecificInit();
     void configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uint32_t mtu);
     void configureJumbo(uint32_t mtu);
     void configureInterruptCoalescing();

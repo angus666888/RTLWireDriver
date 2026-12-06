@@ -398,6 +398,7 @@ namespace RTLBits {
     static constexpr uint32_t EriMask0100      = (0x4U << 12);
     static constexpr uint32_t EriMask1000      = (0x8U << 12);
     static constexpr uint32_t EriMask0011      = (0x3U << 12);
+    static constexpr uint32_t EriMask0101      = (0x5U << 12);
     static constexpr uint32_t EriMask1100      = (0xCU << 12);
     static constexpr uint32_t EriMask1111      = (0xFU << 12);
 
