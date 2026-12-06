@@ -23,7 +23,7 @@ OSDefineMetaClassAndStructors(RTLWireDriver, IOEthernetController)
 
 namespace {
 
-static constexpr uint32_t kWatchdogIntervalMs = 2000U;
+static constexpr uint32_t kWatchdogIntervalMs = 4000U;
 static constexpr uint32_t kMaxJumboMtu        = 9000U;
 
 static IOPMPowerState kRTLPowerStates[kRTLPowerStateCount] = {
@@ -699,7 +699,7 @@ UInt32 RTLWireDriver::outputPacket(mbuf_t m, void *param) {
         // Packet data has been copied into the IOMMU-mapped DMA slot; release mbuf immediately
         freePacket(m);
         if (fWatchdogTimer && !fWatchdogArmed) {
-            fLastTxBusyCount = fDmaRing.getTxBusyCount();
+            fLastTxReclaimSeq = fDmaRing.getTxReclaimSeq();
             fWatchdogTimer->setTimeoutMS(kWatchdogIntervalMs);
             fWatchdogArmed = true;
         }
@@ -1004,24 +1004,29 @@ void RTLWireDriver::watchdogTimeout(OSObject *owner, IOTimerEventSource *src) {
 
     // Reclaim any completed descriptors missed during coalescing
     const uint32_t reclaimed = self->fDmaRing.reclaimTx();
+    if (reclaimed > 0) {
+        if (IOOutputQueue *queue = self->getOutputQueue()) {
+            queue->service();
+        }
+    }
+
     const uint32_t busy = self->fDmaRing.getTxBusyCount();
+    const uint64_t currentSeq = self->fDmaRing.getTxReclaimSeq();
 
     if (busy == 0) {
-        if (reclaimed > 0) {
-            if (IOOutputQueue *queue = self->getOutputQueue()) {
-                queue->service();
-            }
-        }
+        self->fLastTxReclaimSeq = currentSeq;
         return; // Zero idle wakeups once Tx queue drains
     }
 
-    if (reclaimed == 0 && busy == self->fLastTxBusyCount) {
-        RTL_ERR("Tx hang detected (%u descriptors stalled); recovering NIC", busy);
+    // Only declare a true Tx hang if ZERO descriptors completed over the entire 4s window
+    if (currentSeq == self->fLastTxReclaimSeq) {
+        RTL_ERR("Tx hang detected (%u descriptors stalled for %ums); recovering NIC",
+                busy, kWatchdogIntervalMs);
         self->recoverHardware();
         return;
     }
 
-    self->fLastTxBusyCount = busy;
+    self->fLastTxReclaimSeq = currentSeq;
     if (self->fWatchdogTimer) {
         self->fWatchdogTimer->setTimeoutMS(kWatchdogIntervalMs);
         self->fWatchdogArmed = true;

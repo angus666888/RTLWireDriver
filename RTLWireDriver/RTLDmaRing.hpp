@@ -67,6 +67,7 @@ public:
     uint32_t reclaimTx();
     uint32_t getTxFreeCount() const { return kTxDescCount - 1U - fTxBusyCount; }
     uint32_t getTxBusyCount() const { return fTxBusyCount; }
+    uint64_t getTxReclaimSeq() const { return fTxReclaimSeq; }
 
     // Rx Data Path
     uint32_t pollRx(RTLWireDriver *driver,
@@ -123,7 +124,8 @@ private:
     // Ring Indices
     uint32_t fTxHead      { 0 }; // Next descriptor to submit
     uint32_t fTxTail      { 0 }; // Next descriptor to reclaim
-    uint32_t fTxBusyCount { 0 };
+    uint32_t fTxBusyCount  { 0 };
+    uint64_t fTxReclaimSeq { 0 };
     uint32_t fRxIndex     { 0 };
     uint32_t fRxBufSize   { kRxStdBufSize };
     bool     fDebugLog    { false };

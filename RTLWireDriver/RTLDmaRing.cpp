@@ -612,6 +612,7 @@ uint32_t RTLDmaRing::reclaimTx() {
 
         fTxTail = (fTxTail + 1U) & kTxDescMask;
         --fTxBusyCount;
+        ++fTxReclaimSeq;
         ++reclaimed;
     }
     return reclaimed;

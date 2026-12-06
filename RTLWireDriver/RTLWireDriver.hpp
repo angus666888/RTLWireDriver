@@ -151,7 +151,7 @@ private:
     uint32_t             fMulticastFilter[2]{ 0U, 0U };
     uint32_t             fIntrMask          { 0U };
     volatile uint32_t    fPendingIntrStatus { 0U };
-    uint32_t             fLastTxBusyCount   { 0U };
+    uint64_t             fLastTxReclaimSeq  { 0ULL };
     unsigned long        fCurrentPowerState { kRTLPowerStateOn };
     bool                 fNetifEnabled      { false };
     bool                 fLinkUp            { false };
