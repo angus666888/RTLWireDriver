@@ -103,8 +103,9 @@ public:
     void writeMacAddress(const uint8_t mac[6]);
 
     // PCIe ASPM L1 + CLKREQ# + Exit-L1 Power Management Engine
-    void setAspmClkReqEnable(bool enable);
+    void setAspmClkReqEnable(bool enableAspm, bool enableClkReq = true);
     bool isAspmActive() const { return fAspmActive; }
+    bool isClkPmActive() const { return fClkPmActive; }
     bool isPcieAspmL1Capable() const { return fPcieAspmL1Capable; }
     bool isPcieClkPmCapable() const { return fPcieClkPmCapable; }
 
@@ -120,7 +121,7 @@ private:
     void probePciExpressCap();
     void enableExitL1();
     void disableExitL1();
-    void applyPcieLinkControlAspm(bool enable);
+    void applyPcieLinkControlAspm(bool enableAspm, bool enableClkPm);
     bool isValidMac(const uint8_t mac[6]) const;
 
     IOPCIDevice        *fPciDevice         { nullptr };
@@ -141,6 +142,7 @@ private:
     bool                fPcieAspmL1Capable { false };
     bool                fPcieClkPmCapable  { false };
     bool                fAspmActive        { false };
+    bool                fClkPmActive       { false };
 };
 
 #endif /* RTLHal_hpp */

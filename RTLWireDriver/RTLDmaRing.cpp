@@ -659,8 +659,10 @@ uint32_t RTLDmaRing::pollRx(RTLWireDriver *driver,
         if (!hasErr && isComplete && pktLen > 4U && pktLen <= fRxBufSize) {
             pktLen -= 4U; // Strip 4-byte Ethernet FCS
 
-            mbuf_t m = driver->allocRxPacket(pktLen);
+            mbuf_t m = driver->allocRxPacket(pktLen + 2U);
             if (m) {
+                // Align IPv4/IPv6 + TCP/UDP headers on a 16-byte boundary (NET_IP_ALIGN = 2)
+                mbuf_adj(m, 2);
                 bcopy(fRxSlots[idx].virt, mbuf_data(m), pktLen);
 
                 // Hardware Rx Checksum Offload verification

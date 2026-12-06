@@ -125,6 +125,7 @@ void RTLHal::cleanup() {
     fMmioLength        = 0;
     fPciDevice         = nullptr;
     fAspmActive        = false;
+    fClkPmActive       = false;
     fPcieCapOffset     = 0;
     fPcieAspmL1Capable = false;
     fPcieClkPmCapable  = false;
@@ -934,7 +935,7 @@ void RTLHal::disableExitL1() {
     }
 }
 
-void RTLHal::applyPcieLinkControlAspm(bool enable) {
+void RTLHal::applyPcieLinkControlAspm(bool enableAspm, bool enableClkPm) {
     if (!fPciDevice || fPcieCapOffset == 0) {
         return;
     }
@@ -942,10 +943,12 @@ void RTLHal::applyPcieLinkControlAspm(bool enable) {
     const UInt8 linkCtrlOffset = static_cast<UInt8>(fPcieCapOffset + RTLBits::PcieCapLinkCtrl);
     uint16_t linkCtrl = fPciDevice->configRead16(linkCtrlOffset);
 
-    if (enable && fPcieAspmL1Capable) {
+    if (enableAspm && fPcieAspmL1Capable) {
         linkCtrl = static_cast<uint16_t>((linkCtrl & ~RTLBits::PcieLinkCtrl_AspmMask) | RTLBits::PcieLinkCtrl_AspmL1);
-        if (fPcieClkPmCapable) {
+        if (enableClkPm && fPcieClkPmCapable) {
             linkCtrl = static_cast<uint16_t>(linkCtrl | RTLBits::PcieLinkCtrl_ClkPmEn);
+        } else {
+            linkCtrl = static_cast<uint16_t>(linkCtrl & ~RTLBits::PcieLinkCtrl_ClkPmEn);
         }
     } else {
         linkCtrl = static_cast<uint16_t>(linkCtrl & ~(RTLBits::PcieLinkCtrl_AspmMask | RTLBits::PcieLinkCtrl_ClkPmEn));
@@ -954,36 +957,51 @@ void RTLHal::applyPcieLinkControlAspm(bool enable) {
     fPciDevice->configWrite16(linkCtrlOffset, linkCtrl);
 }
 
-void RTLHal::setAspmClkReqEnable(bool enable) {
+void RTLHal::setAspmClkReqEnable(bool enableAspm, bool enableClkReq) {
     if (!rtlSupportsAspm(fMacVersion)) {
-        fAspmActive = false;
+        fAspmActive  = false;
+        fClkPmActive = false;
         return;
     }
 
-    const bool shouldEnable = enable && fConfig.enableASPM && fPcieAspmL1Capable;
+    const bool shouldEnableAspm  = enableAspm && fConfig.enableASPM && fPcieAspmL1Capable;
+    const bool shouldEnableClkPm = shouldEnableAspm && enableClkReq && fPcieClkPmCapable;
 
-    if (shouldEnable) {
+    if (shouldEnableAspm) {
         enableExitL1();
 
         unlockConfigRegs();
         write8(RTLReg::Config5, static_cast<uint8_t>(read8(RTLReg::Config5) | RTLBits::Config5_ASPM_en));
 
-        if (rtlIs8125NewClkReq(fMacVersion)) {
-            write8(RTLReg::IntCfg0_8125, static_cast<uint8_t>(read8(RTLReg::IntCfg0_8125) | RTLBits::IntCfg0_ClkReqEn));
+        if (shouldEnableClkPm) {
+            if (rtlIs8125NewClkReq(fMacVersion)) {
+                write8(RTLReg::IntCfg0_8125, static_cast<uint8_t>(read8(RTLReg::IntCfg0_8125) | RTLBits::IntCfg0_ClkReqEn));
+            } else {
+                write8(RTLReg::Config2, static_cast<uint8_t>(read8(RTLReg::Config2) | RTLBits::Config2_ClkReqEn));
+            }
         } else {
-            write8(RTLReg::Config2, static_cast<uint8_t>(read8(RTLReg::Config2) | RTLBits::Config2_ClkReqEn));
+            if (rtlIs8125NewClkReq(fMacVersion)) {
+                write8(RTLReg::IntCfg0_8125, static_cast<uint8_t>(read8(RTLReg::IntCfg0_8125) & ~RTLBits::IntCfg0_ClkReqEn));
+            } else {
+                write8(RTLReg::Config2, static_cast<uint8_t>(read8(RTLReg::Config2) & ~RTLBits::Config2_ClkReqEn));
+            }
         }
         lockConfigRegs();
 
         if (rtlHasMacOcp(fMacVersion)) {
-            write32(RTLReg::MISC, read32(RTLReg::MISC) | RTLBits::Misc_PwmEn);
+            if (shouldEnableClkPm) {
+                write32(RTLReg::MISC, read32(RTLReg::MISC) | RTLBits::Misc_PwmEn);
+            } else {
+                write32(RTLReg::MISC, read32(RTLReg::MISC) & ~RTLBits::Misc_PwmEn);
+            }
         }
 
         pciCommit();
-        applyPcieLinkControlAspm(true);
-        fAspmActive = true;
+        applyPcieLinkControlAspm(true, shouldEnableClkPm);
+        fAspmActive  = true;
+        fClkPmActive = shouldEnableClkPm;
     } else {
-        applyPcieLinkControlAspm(false);
+        applyPcieLinkControlAspm(false, false);
 
         if (rtlHasMacOcp(fMacVersion)) {
             write32(RTLReg::MISC, read32(RTLReg::MISC) & ~RTLBits::Misc_PwmEn);
@@ -1000,7 +1018,8 @@ void RTLHal::setAspmClkReqEnable(bool enable) {
 
         disableExitL1();
         pciCommit();
-        fAspmActive = false;
+        fAspmActive  = false;
+        fClkPmActive = false;
     }
 }
 

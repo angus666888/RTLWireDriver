@@ -31,8 +31,9 @@
 // ============================================================================
 
 struct RTLDriverConfig {
-    bool enableASPM { true };
-    bool enableEEE  { true };
+    bool enableASPM  { true };
+    bool enableClkPM { false };
+    bool enableEEE   { false };
     bool enableLTR  { true };
     bool enableMSI  { true };
     bool enableWOL  { false };

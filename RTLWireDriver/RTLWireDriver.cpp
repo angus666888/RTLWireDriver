@@ -286,7 +286,8 @@ bool RTLWireDriver::readConfigBool(const char *propName, const char *bootArgName
 }
 
 void RTLWireDriver::loadConfiguration() {
-    fConfig.enableASPM = readConfigBool("EnableASPM", "rtlwire_aspm", true);
+    fConfig.enableASPM  = readConfigBool("EnableASPM",  "rtlwire_aspm",  true);
+    fConfig.enableClkPM = readConfigBool("EnableClkPM", "rtlwire_clkpm", false);
     fConfig.enableEEE  = readConfigBool("EnableEEE",  "rtlwire_eee",  false);
     fConfig.enableLTR  = readConfigBool("EnableLTR",  "rtlwire_ltr",  true);
     fConfig.enableMSI  = readConfigBool("EnableMSI",  "rtlwire_msi",  true);
@@ -419,6 +420,7 @@ void RTLWireDriver::publishDiagnosticProperties() {
     setProperty("RTLInterruptMode", fUsingMsi ? "MSI" : "INTx");
     setProperty("RTLASPMConfigured", fConfig.enableASPM);
     setProperty("RTLASPMActive", fHal.isAspmActive());
+    setProperty("RTLClkPMActive", fHal.isClkPmActive());
     setProperty("RTLEEEConfigured", fConfig.enableEEE);
     setProperty("RTLLTRConfigured", fConfig.enableLTR);
     setProperty("RTLAppleVTDSafe", true);
@@ -462,8 +464,11 @@ bool RTLWireDriver::bringUpHardware() {
     fPhy.configureMedium(fSelectedMediumIdx);
 
     // 8. Re-arm PCIe ASPM L1 + CLKREQ# + Exit-L1 now that hardware is active
-    fHal.setAspmClkReqEnable(fConfig.enableASPM);
+    const bool useClkPm = fConfig.enableClkPM || !fHal.isLinkUp();
+    fHal.setAspmClkReqEnable(fConfig.enableASPM, useClkPm);
     setProperty("RTLASPMActive", fHal.isAspmActive());
+    setProperty("RTLClkPMActive", fHal.isClkPmActive());
+    setProperty("RTLClkPMActive", fHal.isClkPmActive());
 
     // 9. Enable full interrupt mask (Rx/Tx/Link/Error)
     fIntrMask = fHal.getDefaultInterruptMask();
@@ -936,9 +941,11 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
     IOOutputQueue *queue = self->getOutputQueue();
 
     for (uint32_t pass = 0; pass < 4U; ++pass) {
-        const uint32_t liveStatus = self->fHal.readInterruptStatus();
-        if (liveStatus != 0xFFFFFFFFU) {
-            status |= (liveStatus & self->fIntrMask);
+        if (pass > 0 || status == 0) {
+            const uint32_t liveStatus = self->fHal.readInterruptStatus();
+            if (liveStatus != 0xFFFFFFFFU) {
+                status |= (liveStatus & self->fIntrMask);
+            }
         }
         if (status == 0) {
             break;
@@ -961,7 +968,7 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
 
         if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
                        RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
-            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 64U);
+            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 80U);
         }
 
         // Service any newly queued TCP ACKs / bidirectional Tx packets immediately
@@ -1049,6 +1056,10 @@ void RTLWireDriver::updateLinkStatus() {
             fWatchdogTimer->cancelTimeout();
             fWatchdogArmed = false;
         }
+        // Cable unplugged: engage full ASPM L1 + CLKREQ# for deepest CPU Package C-state
+        fHal.setAspmClkReqEnable(fConfig.enableASPM, true);
+        setProperty("RTLASPMActive", fHal.isAspmActive());
+        setProperty("RTLClkPMActive", fHal.isClkPmActive());
         setLinkStatus(kIONetworkLinkValid);
         return;
     }
@@ -1071,6 +1082,11 @@ void RTLWireDriver::updateLinkStatus() {
     }
 
     fLinkUp = true;
+    // Link active: keep ASPM L1 ON (still allows CPU C-states), gate CLKREQ#/ClkPM per EnableClkPM
+    // so active Ping/TCP avoids ~200us PLL re-lock latency on every packet.
+    fHal.setAspmClkReqEnable(fConfig.enableASPM, fConfig.enableClkPM);
+    setProperty("RTLASPMActive", fHal.isAspmActive());
+    setProperty("RTLClkPMActive", fHal.isClkPmActive());
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
                   activeMedium,
                   static_cast<UInt64>(speedMbps) * 1000000ULL);

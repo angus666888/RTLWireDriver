@@ -22,6 +22,8 @@
 			<string>IOPCIDevice</string>
 			<key>EnableASPM</key>
 			<true/>
+			<key>EnableClkPM</key>
+			<false/>
 			<key>EnableEEE</key>
 			<false/>
 			<key>EnableLTR</key>

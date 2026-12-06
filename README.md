@@ -63,7 +63,8 @@
 
 | `Info.plist` / `DeviceProperties` 键 | `boot-args` 参数 | 默认值 | 说明 |
 |---|---|---|---|
-| `EnableASPM` | `rtlwire_aspm=0\|1` | `true` | 开启/关闭 PCIe ASPM L1 + CLKREQ# 省电 |
+| `EnableASPM` | `rtlwire_aspm=0\|1` | `true` | 开启/关闭 PCIe ASPM L1 省电（拔线自动加开 CLKREQ# 极限省电） |
+| `EnableClkPM` | `rtlwire_clkpm=0\|1` | `false` | 插线状态下是否同时关闭 PCIe 参考时钟（`false` 兼顾低延迟与深 C-state，`true` 极限省电） |
 | `EnableEEE` | `rtlwire_eee=0\|1` | `false` | 开启/关闭 Energy Efficient Ethernet（遇老旧交换机掉线可设为 `0`） |
 | `EnableLTR` | `rtlwire_ltr=0\|1` | `true` | 开启/关闭 PCIe Latency Tolerance Reporting |
 | `EnableMSI` | `rtlwire_msi=0\|1` | `true` | 优先使用 MSI 中断（设为 `0` 回退至传统 INTx） |
