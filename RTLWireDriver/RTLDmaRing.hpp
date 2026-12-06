@@ -12,6 +12,7 @@
 #define RTLDmaRing_hpp
 
 #include "RTLHal.hpp"
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/network/IOEthernetController.h>
@@ -65,9 +66,13 @@ public:
                             uint16_t vlanTag,
                             IONetworkStats *netStats);
     uint32_t reclaimTx();
-    uint32_t getTxFreeCount() const { return kTxDescCount - 1U - fTxBusyCount; }
-    uint32_t getTxBusyCount() const { return fTxBusyCount; }
-    uint64_t getTxReclaimSeq() const { return fTxReclaimSeq; }
+    uint32_t reclaimTxLocked();
+    uint32_t getTxFreeCount() const {
+        const uint32_t busy = __atomic_load_n(&fTxBusyCount, __ATOMIC_ACQUIRE);
+        return (busy < kTxDescCount - 1U) ? (kTxDescCount - 1U - busy) : 0U;
+    }
+    uint32_t getTxBusyCount() const { return __atomic_load_n(&fTxBusyCount, __ATOMIC_ACQUIRE); }
+    uint64_t getTxReclaimSeq() const { return __atomic_load_n(&fTxReclaimSeq, __ATOMIC_ACQUIRE); }
 
     // Rx Data Path
     uint32_t pollRx(RTLWireDriver *driver,
@@ -122,6 +127,8 @@ private:
     DmaBuffer     fRxSlots[kRxDescCount]      {};
 
     // Ring Indices
+    IOSimpleLock *fTxLock { nullptr };
+
     uint32_t fTxHead      { 0 }; // Next descriptor to submit
     uint32_t fTxTail      { 0 }; // Next descriptor to reclaim
     uint32_t fTxBusyCount  { 0 };

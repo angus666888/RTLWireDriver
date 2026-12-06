@@ -270,6 +270,9 @@ namespace RTLReg {
     static constexpr uint16_t SwTailPtr0_8125     = 0x2800;
     static constexpr uint16_t HwCloPtr0_8125      = 0x2802;
     static constexpr uint16_t RssCtrl_8125        = 0x4500;
+    static constexpr uint16_t QNumCtrl_8125       = 0x4800;
+    static constexpr uint16_t RxDescCtrl_8125     = 0x00D8;
+    static constexpr uint16_t PauseCtrl_8125      = 0x0382;
 }
 
 // ============================================================================
@@ -314,7 +317,9 @@ namespace RTLBits {
     static constexpr uint32_t TxAutoFifo      = (1U << 7);
 
     // RxConfig (0x44)
-    static constexpr uint32_t RxCfg_FetchMax        = (0xFU << 27);
+    static constexpr uint32_t RxCfg_FetchDflt8125   = (0x8U << 27);
+    static constexpr uint32_t RxCfg_Rx128IntEn      = (1U << 15);
+    static constexpr uint32_t RxCfg_RxMultiEn       = (1U << 14);
     static constexpr uint32_t RxCfg_EarlyOff        = (1U << 11);
     static constexpr uint32_t RxCfg_FifoThreshNone  = (7U << 13);
     static constexpr uint32_t RxCfg_DmaUnlimited    = (7U << 8);

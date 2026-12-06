@@ -286,8 +286,15 @@ void RTLPhy::configureMedium(RTLMediumIndex medium) {
                             advMultiG);
     }
 
-    // Restart auto-negotiation
-    phyWrite(RTLMii::BMCR, bmcr);
+    // Avoid dropping an already-established cold-boot Auto-Neg link unless needed
+    uint16_t curBmcr = 0;
+    const bool alreadyAutoUp = (medium == kRTLMediumAuto) &&
+                               fHal->isLinkUp() &&
+                               phyRead(RTLMii::BMCR, curBmcr) &&
+                               ((curBmcr & RTLMii::BMCR_ANENABLE) != 0);
+    if (!alreadyAutoUp) {
+        phyWrite(RTLMii::BMCR, bmcr);
+    }
     RTL_DBG(fConfig.debugLog, "PHY medium=%u configured (adv100=0x%04x adv1000=0x%04x advMG=0x%04x)",
             static_cast<unsigned>(medium), adv100, adv1000, advMultiG);
 }

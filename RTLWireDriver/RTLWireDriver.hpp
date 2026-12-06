@@ -21,7 +21,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
-#include <IOKit/network/IOGatedOutputQueue.h>
+#include <IOKit/network/IOBasicOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <net/if_media.h>
 #include <net/kpi_interface.h>
@@ -152,6 +152,7 @@ private:
     uint32_t             fIntrMask          { 0U };
     volatile uint32_t    fPendingIntrStatus { 0U };
     uint64_t             fLastTxReclaimSeq  { 0ULL };
+    uint8_t              fLinkPollRetries   { 0U };
     unsigned long        fCurrentPowerState { kRTLPowerStateOn };
     bool                 fNetifEnabled      { false };
     bool                 fLinkUp            { false };

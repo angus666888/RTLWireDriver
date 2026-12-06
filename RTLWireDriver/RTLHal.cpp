@@ -394,7 +394,55 @@ void RTLHal::applyChipSpecificInit() {
         macOcpModify(0xE0C0, 0x4F0FU, 0x4403U);
         macOcpModify(0xE052, 0x0080U, 0x0068U);
         macOcpModify(0xD430, 0x0FFFU, 0x047FU);
-    } else if (rtlHasMacOcp(fMacVersion) && !rtlIs8125Family(fMacVersion)) {
+    } else if (rtlIs8125Family(fMacVersion)) {
+        // Linux r8169 rtl_hw_start_8125b() EPHY tuning
+        if (fMacVersion == RTLMacVersion::MAC_VER_63) {
+            struct EphyEntry { uint16_t reg; uint16_t clearMask; uint16_t setBits; };
+            static constexpr EphyEntry kEphy8125B[] = {
+                { 0x0B, 0xFFFF, 0xA908 },
+                { 0x1E, 0xFFFF, 0x20EB },
+                { 0x4B, 0xFFFF, 0xA908 },
+                { 0x5E, 0xFFFF, 0x20EB },
+                { 0x22, 0x0030, 0x0020 },
+                { 0x62, 0x0030, 0x0020 }
+            };
+            for (const auto &e : kEphy8125B) {
+                uint16_t val = 0;
+                if (e.clearMask == 0xFFFFU) {
+                    ephyWrite(e.reg, e.setBits);
+                } else if (ephyRead(e.reg, val)) {
+                    ephyWrite(e.reg, static_cast<uint16_t>((val & ~e.clearMask) | e.setBits));
+                }
+            }
+        }
+
+        // Linux r8169 rtl_hw_start_8125_common():
+        // Force single-queue Ring 0, standard 16-byte Tx/Rx descriptors, disable UPS & MSI-X vec map
+        if (fMmioLength > RTLReg::PauseCtrl_8125 + 2) {
+            write16(RTLReg::PauseCtrl_8125, 0x221BU);
+        }
+        if (fMmioLength > RTLReg::RssCtrl_8125 + 4) {
+            write32(RTLReg::RssCtrl_8125, 0x00000000U);
+        }
+        if (fMmioLength > RTLReg::QNumCtrl_8125 + 2) {
+            write16(RTLReg::QNumCtrl_8125, 0x0000U);
+        }
+
+        // Clear MSI-X / legacy vector mapping so unified IntrMask_8125/IntrStatus_8125 fires MSI cleanly
+        write8(RTLReg::IntCfg0_8125, static_cast<uint8_t>(read8(RTLReg::IntCfg0_8125) & ~RTLBits::IntCfg0_Enable));
+        write8(RTLReg::IntCfg1_8125, 0x00U);
+
+        // Disable Rx descriptor v3 extended format & new Tx descriptor format (critical on cold boot!)
+        write8(RTLReg::RxDescCtrl_8125, static_cast<uint8_t>(read8(RTLReg::RxDescCtrl_8125) & ~0x02U));
+        macOcpModify(0xEB58, 0x0001U, 0x0000U);
+
+        // Disable UPS (Ultra Power Saving) & clean MAC OCP multicast/pacing regs
+        macOcpModify(0xD40A, 0x0010U, 0x0000U);
+        write8(RTLReg::Config1, static_cast<uint8_t>(read8(RTLReg::Config1) & ~0x10U));
+        macOcpWrite(0xC140, 0xFFFFU);
+        macOcpWrite(0xC142, 0xFFFFU);
+        macOcpModify(0xC0B4, 0x0000U, 0x000CU);
+    } else if (rtlHasMacOcp(fMacVersion)) {
         // 8168G / 8411B / 8168EP / 8168FP pause & FIFO thresholds
         eriWrite(0x0C8, RTLBits::EriMask0101, 0x00080002U);
         eriWrite(0x0E8, RTLBits::EriMask0101, 0x00100006U);
@@ -458,7 +506,7 @@ void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uin
                      RTLBits::RxCfg_AcceptMulticast |
                      RTLBits::RxCfg_AcceptMyPhys;
     if (rtlIs8125Family(fMacVersion)) {
-        rxCfg |= RTLBits::RxCfg_FetchMax | RTLBits::RxCfg_EarlyOff;
+        rxCfg |= RTLBits::RxCfg_FetchDflt8125 | RTLBits::RxCfg_Rx128IntEn | RTLBits::RxCfg_RxMultiEn;
     }
     write32(RTLReg::RxConfig, rxCfg);
     pciCommit();
@@ -501,8 +549,8 @@ void RTLHal::configureJumbo(uint32_t mtu) {
 void RTLHal::configureInterruptCoalescing() {
     if (rtlIs8125Family(fMacVersion)) {
         // 8125/8126 Interrupt Mitigation v2: low-latency coalescing
-        write16(RTLReg::IntMitiV2_0_Rx, 0x0024U);
-        write16(RTLReg::IntMitiV2_0_Tx, 0x0024U);
+        write16(RTLReg::IntMitiV2_0_Rx, 0x0000U);
+        write16(RTLReg::IntMitiV2_0_Tx, 0x0000U);
     } else {
         // 8168/810x: zero artificial coalescing delay (matches Linux r8169 default)
         // to maximize multi-stream TSO upload & BIDIR throughput.

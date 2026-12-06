@@ -578,7 +578,7 @@ IOWorkLoop *RTLWireDriver::getWorkLoop() const {
 }
 
 IOOutputQueue *RTLWireDriver::createOutputQueue() {
-    return IOGatedOutputQueue::withTarget(this, getWorkLoop(), RTLDmaRing::kTxDescCount);
+    return IOBasicOutputQueue::withTarget(this, RTLDmaRing::kTxDescCount * 2U);
 }
 
 bool RTLWireDriver::configureInterface(IONetworkInterface *interface) {
@@ -618,11 +618,19 @@ IOReturn RTLWireDriver::enable(IONetworkInterface *netif) {
         return kIOReturnIOError;
     }
 
-    fNetifEnabled = true;
+    __atomic_store_n(&fNetifEnabled, true, __ATOMIC_RELEASE);
     updateLinkStatus();
 
+    // If link is still negotiating at cold boot (e.g. 2.5GBASE-T), poll briefly
+    // for up to 5s so we never miss the initial Link UP transition.
+    if (!fLinkUp && fWatchdogTimer) {
+        fLinkPollRetries = 5U;
+        fWatchdogTimer->setTimeoutMS(1000U);
+        fWatchdogArmed = true;
+    }
+
     if (IOOutputQueue *queue = getOutputQueue()) {
-        queue->setCapacity(RTLDmaRing::kTxDescCount);
+        queue->setCapacity(RTLDmaRing::kTxDescCount * 2U);
         queue->start();
     }
 
@@ -673,18 +681,11 @@ UInt32 RTLWireDriver::outputPacket(mbuf_t m, void *param) {
         return kIOReturnOutputDropped;
     }
 
-    if (!fNetifEnabled || fCurrentPowerState != kRTLPowerStateOn) {
+    if (!__atomic_load_n(&fNetifEnabled, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&fCurrentPowerState, __ATOMIC_ACQUIRE) != kRTLPowerStateOn) {
         freePacket(m);
         return kIOReturnOutputDropped;
-    }
-
-    if (!fLinkUp) {
-        if (fHal.isLinkUp()) {
-            updateLinkStatus();
-        } else {
-            freePacket(m);
-            return kIOReturnOutputDropped;
-        }
     }
 
     UInt32 csumDemand = 0;
@@ -700,15 +701,7 @@ UInt32 RTLWireDriver::outputPacket(mbuf_t m, void *param) {
     const UInt32 result = fDmaRing.transmitPacket(
         m, fHal, csumDemand, tsoFlags, tsoMss, hasVlan, vlanTag, fNetStats);
 
-    if (result == kIOReturnOutputSuccess) {
-        // Packet data has been copied into the IOMMU-mapped DMA slot; release mbuf immediately
-        freePacket(m);
-        if (fWatchdogTimer && !fWatchdogArmed) {
-            fLastTxReclaimSeq = fDmaRing.getTxReclaimSeq();
-            fWatchdogTimer->setTimeoutMS(kWatchdogIntervalMs);
-            fWatchdogArmed = true;
-        }
-    } else if (result == kIOReturnOutputDropped) {
+    if (result == kIOReturnOutputSuccess || result == kIOReturnOutputDropped) {
         freePacket(m);
     }
     // On kIOReturnOutputStall: do NOT free m; IOOutputQueue will retry when TxOK services the queue
@@ -940,7 +933,7 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
 
     IOOutputQueue *queue = self->getOutputQueue();
 
-    for (uint32_t pass = 0; pass < 4U; ++pass) {
+    for (uint32_t pass = 0; pass < 8U; ++pass) {
         if (pass > 0 || status == 0) {
             const uint32_t liveStatus = self->fHal.readInterruptStatus();
             if (liveStatus != 0xFFFFFFFFU) {
@@ -959,22 +952,15 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
             return;
         }
 
-        // Prioritize Tx reclamation & output queue servicing on every pass so heavy
-        // multi-stream Rx floods never starve Tx under bidirectional (BIDIR) load.
-        self->fDmaRing.reclaimTx();
-        if (queue && queue->getSize() > 0) {
-            queue->service();
+        if ((status & (RTLBits::IntrTxOK | RTLBits::IntrTxErr)) != 0) {
+            if (self->fDmaRing.reclaimTx() > 0 && queue && queue->getSize() > 0) {
+                queue->service();
+            }
         }
 
         if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
                        RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
-            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 80U);
-        }
-
-        // Service any newly queued TCP ACKs / bidirectional Tx packets immediately
-        if (queue && queue->getSize() > 0) {
-            self->fDmaRing.reclaimTx();
-            queue->service();
+            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 128U);
         }
 
         if ((status & RTLBits::IntrLinkChg) != 0) {
@@ -1010,7 +996,19 @@ void RTLWireDriver::watchdogTimeout(OSObject *owner, IOTimerEventSource *src) {
     }
 
     self->fWatchdogArmed = false;
-    if (!self->fNetifEnabled || !self->fLinkUp || self->fCurrentPowerState != kRTLPowerStateOn) {
+    if (!self->fNetifEnabled || self->fCurrentPowerState != kRTLPowerStateOn) {
+        return;
+    }
+
+    if (!self->fLinkUp) {
+        if (self->fHal.isLinkUp()) {
+            self->fLinkPollRetries = 0;
+            self->updateLinkStatus();
+        } else if (self->fLinkPollRetries > 0 && self->fWatchdogTimer) {
+            --self->fLinkPollRetries;
+            self->fWatchdogTimer->setTimeoutMS(1000U);
+            self->fWatchdogArmed = true;
+        }
         return;
     }
 
@@ -1027,7 +1025,11 @@ void RTLWireDriver::watchdogTimeout(OSObject *owner, IOTimerEventSource *src) {
 
     if (busy == 0) {
         self->fLastTxReclaimSeq = currentSeq;
-        return; // Zero idle wakeups once Tx queue drains
+        if (self->fWatchdogTimer && self->fLinkUp) {
+            self->fWatchdogTimer->setTimeoutMS(kWatchdogIntervalMs);
+            self->fWatchdogArmed = true;
+        }
+        return;
     }
 
     // Only declare a true Tx hang if ZERO descriptors completed over the entire 4s window
@@ -1081,7 +1083,7 @@ void RTLWireDriver::updateLinkStatus() {
         RTL_LOG("Link up: %u Mbps %s-duplex", speedMbps, fullDuplex ? "full" : "half");
     }
 
-    fLinkUp = true;
+    __atomic_store_n(&fLinkUp, true, __ATOMIC_RELEASE);
     // Link active: keep ASPM L1 ON (still allows CPU C-states), gate CLKREQ#/ClkPM per EnableClkPM
     // so active Ping/TCP avoids ~200us PLL re-lock latency on every packet.
     fHal.setAspmClkReqEnable(fConfig.enableASPM, fConfig.enableClkPM);
@@ -1090,6 +1092,11 @@ void RTLWireDriver::updateLinkStatus() {
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
                   activeMedium,
                   static_cast<UInt64>(speedMbps) * 1000000ULL);
+    if (fWatchdogTimer && !fWatchdogArmed) {
+        fLastTxReclaimSeq = fDmaRing.getTxReclaimSeq();
+        fWatchdogTimer->setTimeoutMS(kWatchdogIntervalMs);
+        fWatchdogArmed = true;
+    }
 }
 
 // ============================================================================

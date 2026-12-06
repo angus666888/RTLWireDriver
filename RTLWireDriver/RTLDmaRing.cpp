@@ -262,6 +262,12 @@ bool RTLDmaRing::init(uint32_t mtu, bool debugLog) {
     cleanup();
     fDebugLog = debugLog;
 
+    fTxLock = IOSimpleLockAlloc();
+    if (!fTxLock) {
+        RTL_ERR("Failed to allocate Tx spinlock");
+        return false;
+    }
+
     const uint32_t txRingBytes = kTxDescCount * static_cast<uint32_t>(sizeof(RTLTxDesc));
     const uint32_t rxRingBytes = kRxDescCount * static_cast<uint32_t>(sizeof(RTLRxDesc));
 
@@ -320,6 +326,10 @@ void RTLDmaRing::cleanup() {
     fTxTail      = 0;
     fTxBusyCount = 0;
     fRxIndex     = 0;
+    if (fTxLock) {
+        IOSimpleLockFree(fTxLock);
+        fTxLock = nullptr;
+    }
 }
 
 bool RTLDmaRing::resizeRxBuffers(uint32_t mtu) {
@@ -341,6 +351,8 @@ void RTLDmaRing::resetRings() {
     if (!fTxRing || !fRxRing) {
         return;
     }
+
+    const IOInterruptState state = fTxLock ? IOSimpleLockLockDisableInterrupt(fTxLock) : 0;
 
     bzero(fTxRing, kTxDescCount * sizeof(RTLTxDesc));
     fTxRing[kTxDescCount - 1U].opts1 = OSSwapHostToLittleInt32(RTLDescBits::RingEnd);
@@ -369,6 +381,10 @@ void RTLDmaRing::resetRings() {
     fTxTail      = 0;
     fTxBusyCount = 0;
     fRxIndex     = 0;
+
+    if (fTxLock) {
+        IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
+    }
 }
 
 // ============================================================================
@@ -421,11 +437,9 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
                                   bool hasVlan,
                                   uint16_t vlanTag,
                                   IONetworkStats *netStats) {
-    if (!m || !fTxRing) {
+    if (!m || !fTxRing || !fTxLock) {
         return kIOReturnOutputDropped;
     }
-
-    reclaimTx();
 
     const uint32_t rawLen = static_cast<uint32_t>(mbuf_pkthdr_len(m));
     if (rawLen == 0 || rawLen > kTxLargeBufSize) {
@@ -435,51 +449,55 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
         return kIOReturnOutputDropped;
     }
 
-    // Pad short frames to 60 bytes to avoid Realtek hardware short-frame pad/csum errata
     const uint32_t txLen = (rawLen < 60U) ? 60U : rawLen;
     const bool useLarge  = (txLen > kTxNormalBufSize);
 
-    int8_t largeIdx = -1;
-    uint8_t *dstVirt = nullptr;
+    // Phase A (brief spinlock): reclaim completed descriptors & reserve slot(s)
+    int8_t   largeIdx    = -1;
+    uint32_t firstIdx    = 0;
     uint32_t neededDescs = 1U;
+    uint8_t *dstVirt     = nullptr;
 
-    if (useLarge) {
-        largeIdx = acquireLargeTxBuffer();
-        if (largeIdx < 0) {
-            reclaimTx();
+    {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fTxLock);
+        reclaimTxLocked();
+
+        if (useLarge) {
             largeIdx = acquireLargeTxBuffer();
             if (largeIdx < 0) {
+                IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
                 return kIOReturnOutputStall;
             }
-        }
-        auto &lbuf = fTxLarge[static_cast<uint32_t>(largeIdx)];
-        dstVirt = lbuf.virt;
+            auto &lbuf = fTxLarge[static_cast<uint32_t>(largeIdx)];
+            dstVirt = lbuf.virt;
 
-        // Calculate how many IOMMU/physical segments cover txLen
-        uint32_t remain = txLen;
-        neededDescs = 0;
-        for (uint32_t s = 0; s < lbuf.numSegs && remain > 0; ++s) {
-            const uint32_t segLen = static_cast<uint32_t>(lbuf.segs[s].fLength);
-            remain = (remain > segLen) ? (remain - segLen) : 0;
-            ++neededDescs;
+            uint32_t remain = txLen;
+            neededDescs = 0;
+            for (uint32_t s = 0; s < lbuf.numSegs && remain > 0; ++s) {
+                const uint32_t segLen = static_cast<uint32_t>(lbuf.segs[s].fLength);
+                remain = (remain > segLen) ? (remain - segLen) : 0;
+                ++neededDescs;
+            }
         }
+
+        if ((kTxDescCount - 1U - fTxBusyCount) < neededDescs) {
+            if (largeIdx >= 0) {
+                fTxLarge[static_cast<uint32_t>(largeIdx)].inUse = false;
+            }
+            IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
+            return kIOReturnOutputStall;
+        }
+
+        firstIdx = fTxHead;
+        if (!useLarge) {
+            dstVirt = fTxSlots[firstIdx].virt;
+        }
+        IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
     }
 
-    if (getTxFreeCount() < neededDescs) {
-        if (largeIdx >= 0) {
-            fTxLarge[static_cast<uint32_t>(largeIdx)].inUse = false;
-        }
-        return kIOReturnOutputStall;
-    }
-
-    if (!useLarge) {
-        dstVirt = fTxSlots[fTxHead].virt;
-    }
-
-    // Linearize mbuf chain into IOMMU-mapped buffer (zero raw physical address usage)
+    // Phase B (LOCK-FREE!): copy payload, short-frame SW checksum, and compute offload flags
     mbuf_copydata(m, 0, rawLen, dstVirt);
 
-    // Fix Realtek short-frame (< 64B) hardware checksum/padding erratum in software
     if (rawLen < 64U && csumDemand != 0 && (tsoFlags == 0 || tsoMss == 0)) {
         rtlCompleteShortFrameChecksum(dstVirt, rawLen, csumDemand);
     }
@@ -488,7 +506,6 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
         bzero(dstVirt + rawLen, txLen - rawLen);
     }
 
-    // Build hardware offload flags (opts1Base, opts2Base)
     uint32_t opts1Base = 0;
     uint32_t opts2Base = 0;
 
@@ -525,75 +542,78 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
             }
         }
     } else if (csumDemand != 0) {
-        // Legacy 8168B / 8101E (TD0)
         if (csumDemand & IONetworkController::kChecksumIP)  opts1Base |= RTLDescBits::TD0_IP_CS;
         if (csumDemand & IONetworkController::kChecksumTCP) opts1Base |= RTLDescBits::TD0_TCP_CS;
         if (csumDemand & IONetworkController::kChecksumUDP) opts1Base |= RTLDescBits::TD0_UDP_CS;
     }
 
-    if (!useLarge) {
-        const uint32_t idx = fTxHead;
-        uint32_t opts1 = opts1Base | RTLDescBits::DescOwn | RTLDescBits::FirstFrag | RTLDescBits::LastFrag | (txLen & RTLDescBits::TxLenMask);
-        if (idx == kTxDescCount - 1U) {
-            opts1 |= RTLDescBits::RingEnd;
-        }
+    // Phase C (brief spinlock): publish hardware descriptor(s) & ring doorbell
+    {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fTxLock);
 
-        fTxRing[idx].addr  = OSSwapHostToLittleInt64(fTxSlots[idx].iova);
-        fTxRing[idx].opts2 = OSSwapHostToLittleInt32(opts2Base);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        fTxRing[idx].opts1 = OSSwapHostToLittleInt32(opts1);
-
-        fTxMeta[idx].largeBufIndex = -1;
-        fTxMeta[idx].isLastFrag    = true;
-
-        fTxHead = (idx + 1U) & kTxDescMask;
-        fTxBusyCount += 1U;
-    } else {
-        auto &lbuf = fTxLarge[static_cast<uint32_t>(largeIdx)];
-        const uint32_t firstIdx = fTxHead;
-        uint32_t firstOpts1 = 0;
-        uint32_t remain = txLen;
-
-        for (uint32_t s = 0; s < neededDescs; ++s) {
-            const uint32_t idx = (firstIdx + s) & kTxDescMask;
-            const uint32_t segMax = static_cast<uint32_t>(lbuf.segs[s].fLength);
-            const uint32_t segLen = (remain < segMax) ? remain : segMax;
-            remain -= segLen;
-
-            uint32_t opts1 = opts1Base | (segLen & RTLDescBits::TxLenMask);
+        if (!useLarge) {
+            const uint32_t idx = firstIdx;
+            uint32_t opts1 = opts1Base | RTLDescBits::DescOwn | RTLDescBits::FirstFrag | RTLDescBits::LastFrag | (txLen & RTLDescBits::TxLenMask);
             if (idx == kTxDescCount - 1U) {
                 opts1 |= RTLDescBits::RingEnd;
             }
-            if (s == 0) {
-                opts1 |= RTLDescBits::FirstFrag;
-            }
-            if (s == neededDescs - 1U) {
-                opts1 |= RTLDescBits::LastFrag;
-            }
 
-            fTxRing[idx].addr  = OSSwapHostToLittleInt64(lbuf.segs[s].fIOVMAddr);
+            fTxRing[idx].addr  = OSSwapHostToLittleInt64(fTxSlots[idx].iova);
             fTxRing[idx].opts2 = OSSwapHostToLittleInt32(opts2Base);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            fTxRing[idx].opts1 = OSSwapHostToLittleInt32(opts1);
 
-            fTxMeta[idx].largeBufIndex = (s == neededDescs - 1U) ? largeIdx : -1;
-            fTxMeta[idx].isLastFrag    = (s == neededDescs - 1U);
+            fTxMeta[idx].largeBufIndex = -1;
+            fTxMeta[idx].isLastFrag    = true;
 
-            if (s == 0) {
-                firstOpts1 = opts1 | RTLDescBits::DescOwn;
-            } else {
-                __atomic_thread_fence(__ATOMIC_RELEASE);
-                fTxRing[idx].opts1 = OSSwapHostToLittleInt32(opts1 | RTLDescBits::DescOwn);
+            fTxHead = (idx + 1U) & kTxDescMask;
+            __atomic_store_n(&fTxBusyCount, fTxBusyCount + 1U, __ATOMIC_RELEASE);
+        } else {
+            auto &lbuf = fTxLarge[static_cast<uint32_t>(largeIdx)];
+            uint32_t firstOpts1 = 0;
+            uint32_t remain = txLen;
+
+            for (uint32_t s = 0; s < neededDescs; ++s) {
+                const uint32_t idx = (firstIdx + s) & kTxDescMask;
+                const uint32_t segMax = static_cast<uint32_t>(lbuf.segs[s].fLength);
+                const uint32_t segLen = (remain < segMax) ? remain : segMax;
+                remain -= segLen;
+
+                uint32_t opts1 = opts1Base | (segLen & RTLDescBits::TxLenMask);
+                if (idx == kTxDescCount - 1U) {
+                    opts1 |= RTLDescBits::RingEnd;
+                }
+                if (s == 0) {
+                    opts1 |= RTLDescBits::FirstFrag;
+                }
+                if (s == neededDescs - 1U) {
+                    opts1 |= RTLDescBits::LastFrag;
+                }
+
+                fTxRing[idx].addr  = OSSwapHostToLittleInt64(lbuf.segs[s].fIOVMAddr);
+                fTxRing[idx].opts2 = OSSwapHostToLittleInt32(opts2Base);
+
+                fTxMeta[idx].largeBufIndex = (s == neededDescs - 1U) ? largeIdx : -1;
+                fTxMeta[idx].isLastFrag    = (s == neededDescs - 1U);
+
+                if (s == 0) {
+                    firstOpts1 = opts1 | RTLDescBits::DescOwn;
+                } else {
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    fTxRing[idx].opts1 = OSSwapHostToLittleInt32(opts1 | RTLDescBits::DescOwn);
+                }
             }
+
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            fTxRing[firstIdx].opts1 = OSSwapHostToLittleInt32(firstOpts1);
+
+            fTxHead = (firstIdx + neededDescs) & kTxDescMask;
+            __atomic_store_n(&fTxBusyCount, fTxBusyCount + neededDescs, __ATOMIC_RELEASE);
         }
 
-        // Hand ownership of the first fragment to hardware LAST so all fragments are valid
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        fTxRing[firstIdx].opts1 = OSSwapHostToLittleInt32(firstOpts1);
-
-        fTxHead = (firstIdx + neededDescs) & kTxDescMask;
-        fTxBusyCount += neededDescs;
+        hal.triggerTxPoll();
+        IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
     }
-
-    hal.triggerTxPoll();
 
     if (netStats) {
         netStats->outputPackets++;
@@ -601,7 +621,7 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
     return kIOReturnOutputSuccess;
 }
 
-uint32_t RTLDmaRing::reclaimTx() {
+uint32_t RTLDmaRing::reclaimTxLocked() {
     uint32_t reclaimed = 0;
     while (fTxBusyCount > 0) {
         const uint32_t opts1 = OSSwapLittleToHostInt32(fTxRing[fTxTail].opts1);
@@ -617,10 +637,20 @@ uint32_t RTLDmaRing::reclaimTx() {
         fTxMeta[fTxTail].isLastFrag    = false;
 
         fTxTail = (fTxTail + 1U) & kTxDescMask;
-        --fTxBusyCount;
-        ++fTxReclaimSeq;
+        __atomic_store_n(&fTxBusyCount, fTxBusyCount - 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&fTxReclaimSeq, fTxReclaimSeq + 1ULL, __ATOMIC_RELEASE);
         ++reclaimed;
     }
+    return reclaimed;
+}
+
+uint32_t RTLDmaRing::reclaimTx() {
+    if (!fTxLock) {
+        return 0;
+    }
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fTxLock);
+    const uint32_t reclaimed = reclaimTxLocked();
+    IOSimpleLockUnlockEnableInterrupt(fTxLock, state);
     return reclaimed;
 }
 
@@ -659,10 +689,8 @@ uint32_t RTLDmaRing::pollRx(RTLWireDriver *driver,
         if (!hasErr && isComplete && pktLen > 4U && pktLen <= fRxBufSize) {
             pktLen -= 4U; // Strip 4-byte Ethernet FCS
 
-            mbuf_t m = driver->allocRxPacket(pktLen + 2U);
+            mbuf_t m = driver->allocRxPacket(pktLen);
             if (m) {
-                // Align IPv4/IPv6 + TCP/UDP headers on a 16-byte boundary (NET_IP_ALIGN = 2)
-                mbuf_adj(m, 2);
                 bcopy(fRxSlots[idx].virt, mbuf_data(m), pktLen);
 
                 // Hardware Rx Checksum Offload verification
