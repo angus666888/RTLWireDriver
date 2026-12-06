@@ -23,7 +23,7 @@
 			<key>EnableASPM</key>
 			<true/>
 			<key>EnableEEE</key>
-			<true/>
+			<false/>
 			<key>EnableLTR</key>
 			<true/>
 			<key>EnableMSI</key>

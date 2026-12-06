@@ -75,6 +75,10 @@ bool RTLWireDriver::init(OSDictionary *properties) {
 }
 
 void RTLWireDriver::free() {
+    if (fIfnet) {
+        ifnet_release(fIfnet);
+        fIfnet = nullptr;
+    }
     fDmaRing.cleanup();
     OSSafeReleaseNULL(fMediumDict);
     OSSafeReleaseNULL(fWatchdogTimer);
@@ -193,6 +197,10 @@ fail:
 }
 
 void RTLWireDriver::stop(IOService *provider) {
+    if (fIfnet) {
+        ifnet_release(fIfnet);
+        fIfnet = nullptr;
+    }
     if (fNetif) {
         detachInterface(fNetif);
         OSSafeReleaseNULL(fNetif);
@@ -279,7 +287,7 @@ bool RTLWireDriver::readConfigBool(const char *propName, const char *bootArgName
 
 void RTLWireDriver::loadConfiguration() {
     fConfig.enableASPM = readConfigBool("EnableASPM", "rtlwire_aspm", true);
-    fConfig.enableEEE  = readConfigBool("EnableEEE",  "rtlwire_eee",  true);
+    fConfig.enableEEE  = readConfigBool("EnableEEE",  "rtlwire_eee",  false);
     fConfig.enableLTR  = readConfigBool("EnableLTR",  "rtlwire_ltr",  true);
     fConfig.enableMSI  = readConfigBool("EnableMSI",  "rtlwire_msi",  true);
     fConfig.enableWOL  = readConfigBool("EnableWOL",  "rtlwire_wol",  false);
@@ -528,6 +536,27 @@ void RTLWireDriver::applyMulticastAndRxMode() {
 
     const bool hasMulticast = (fMulticastFilter[0] != 0 || fMulticastFilter[1] != 0);
     fHal.setRxMode(fPromiscuous, fAllMulticast, hasMulticast);
+}
+
+
+void RTLWireDriver::recordRxIfnetStats(uint64_t packets, uint64_t bytes, uint64_t errors) {
+    if (packets == 0 && bytes == 0 && errors == 0) {
+        return;
+    }
+    if (!fIfnet && fNetif) {
+        char ifName[32] {};
+        const char *prefix = fNetif->getNamePrefix();
+        if (prefix) {
+            snprintf(ifName, sizeof(ifName), "%s%u", prefix, static_cast<unsigned>(fNetif->getUnitNumber()));
+            ifnet_t found = nullptr;
+            if (ifnet_find_by_name(ifName, &found) == 0 && found != nullptr) {
+                fIfnet = found;
+            }
+        }
+    }
+    if (fIfnet) {
+        ifnet_stat_increment_in(fIfnet, packets, bytes, errors);
+    }
 }
 
 // ============================================================================
@@ -923,7 +952,7 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
 
         if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
                        RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
-            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 64U);
+            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 128U);
         }
 
         if ((status & (RTLBits::IntrTxOK | RTLBits::IntrTxErr)) != 0) {
@@ -933,10 +962,7 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
                     queue->service();
                 }
             }
-            if (self->fDmaRing.getTxBusyCount() == 0 && self->fWatchdogTimer && self->fWatchdogArmed) {
-                self->fWatchdogTimer->cancelTimeout();
-                self->fWatchdogArmed = false;
-            }
+
         }
 
         if ((status & RTLBits::IntrLinkChg) != 0) {

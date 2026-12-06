@@ -24,6 +24,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <net/if_media.h>
+#include <net/kpi_interface.h>
 
 // Ensure 2.5G / 5G medium constants compile cleanly across macOS 12..26.5 SDKs
 #ifndef IFM_2500_T
@@ -94,6 +95,7 @@ public:
     void   applyRxChecksum(mbuf_t m, UInt32 mask) {
         setChecksumResult(m, kChecksumFamilyTCPIP, mask, mask);
     }
+    void   recordRxIfnetStats(uint64_t packets, uint64_t bytes, uint64_t errors);
 
 private:
     // Initialization & Teardown Helpers
@@ -136,6 +138,7 @@ private:
 
     // Networking State
     IOEthernetInterface *fNetif         { nullptr };
+    ifnet_t              fIfnet         { nullptr };
     IONetworkStats      *fNetStats      { nullptr };
     IOEthernetStats     *fEtherStats    { nullptr };
     OSDictionary        *fMediumDict    { nullptr };

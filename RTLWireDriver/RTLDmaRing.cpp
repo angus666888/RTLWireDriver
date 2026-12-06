@@ -10,6 +10,121 @@
 
 #include <libkern/OSByteOrder.h>
 
+namespace {
+
+static uint16_t rtlOnesCompChecksum(const uint8_t *data, uint32_t len, uint32_t initSum = 0) {
+    uint32_t sum = initSum;
+    while (len >= 2U) {
+        sum += (static_cast<uint32_t>(data[0]) << 8) | static_cast<uint32_t>(data[1]);
+        data += 2;
+        len  -= 2U;
+    }
+    if (len == 1U) {
+        sum += static_cast<uint32_t>(data[0]) << 8;
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFU);
+}
+
+// Realtek 8168/8125 hardware checksum offload corrupts short frames (< 64 bytes)
+// when padded to Ethernet minimum length (60 bytes). Compute IP/TCP/UDP checksums
+// in software and clear hardware offload bits for these short frames.
+static void rtlCompleteShortFrameChecksum(uint8_t *frame, uint32_t rawLen, uint32_t &csumDemand) {
+    if (csumDemand == 0 || rawLen < 14U) {
+        return;
+    }
+
+    uint32_t l2Len = 14U;
+    uint16_t etherType = static_cast<uint16_t>((static_cast<uint16_t>(frame[12]) << 8) | frame[13]);
+    if (etherType == 0x8100U && rawLen >= 18U) {
+        l2Len = 18U;
+        etherType = static_cast<uint16_t>((static_cast<uint16_t>(frame[16]) << 8) | frame[17]);
+    }
+
+    if (etherType == 0x0800U && rawLen >= l2Len + 20U) {
+        uint8_t *ip = frame + l2Len;
+        const uint32_t ihl = static_cast<uint32_t>(ip[0] & 0x0FU) * 4U;
+        const uint32_t ipTotalLen = (static_cast<uint32_t>(ip[2]) << 8) | ip[3];
+        if (ihl < 20U || l2Len + ihl > rawLen) {
+            return;
+        }
+
+        if ((csumDemand & IONetworkController::kChecksumIP) != 0) {
+            ip[10] = 0;
+            ip[11] = 0;
+            const uint16_t ipCsum = rtlOnesCompChecksum(ip, ihl);
+            ip[10] = static_cast<uint8_t>(ipCsum >> 8);
+            ip[11] = static_cast<uint8_t>(ipCsum & 0xFFU);
+        }
+
+        const uint8_t proto = ip[9];
+        if (ipTotalLen > ihl && l2Len + ipTotalLen <= rawLen) {
+            uint8_t *l4 = ip + ihl;
+            const uint32_t l4Len = ipTotalLen - ihl;
+            uint32_t pseudo = 0;
+            pseudo += (static_cast<uint32_t>(ip[12]) << 8) | ip[13];
+            pseudo += (static_cast<uint32_t>(ip[14]) << 8) | ip[15];
+            pseudo += (static_cast<uint32_t>(ip[16]) << 8) | ip[17];
+            pseudo += (static_cast<uint32_t>(ip[18]) << 8) | ip[19];
+            pseudo += static_cast<uint32_t>(proto);
+            pseudo += l4Len;
+
+            if (proto == 17U && (csumDemand & IONetworkController::kChecksumUDP) != 0 && l4Len >= 8U) {
+                l4[6] = 0;
+                l4[7] = 0;
+                uint16_t csum = rtlOnesCompChecksum(l4, l4Len, pseudo);
+                if (csum == 0) {
+                    csum = 0xFFFFU; // RFC 768
+                }
+                l4[6] = static_cast<uint8_t>(csum >> 8);
+                l4[7] = static_cast<uint8_t>(csum & 0xFFU);
+            } else if (proto == 6U && (csumDemand & IONetworkController::kChecksumTCP) != 0 && l4Len >= 20U) {
+                l4[16] = 0;
+                l4[17] = 0;
+                const uint16_t csum = rtlOnesCompChecksum(l4, l4Len, pseudo);
+                l4[16] = static_cast<uint8_t>(csum >> 8);
+                l4[17] = static_cast<uint8_t>(csum & 0xFFU);
+            }
+        }
+        csumDemand = 0;
+    } else if (etherType == 0x86DDU && rawLen >= l2Len + 40U) {
+        uint8_t *ip6 = frame + l2Len;
+        const uint32_t payloadLen = (static_cast<uint32_t>(ip6[4]) << 8) | ip6[5];
+        const uint8_t nextHdr = ip6[6];
+        if (l2Len + 40U + payloadLen <= rawLen) {
+            uint8_t *l4 = ip6 + 40U;
+            uint32_t pseudo = 0;
+            for (uint32_t i = 8U; i < 40U; i += 2U) {
+                pseudo += (static_cast<uint32_t>(ip6[i]) << 8) | ip6[i + 1U];
+            }
+            pseudo += payloadLen + static_cast<uint32_t>(nextHdr);
+
+            if (nextHdr == 17U && (csumDemand & IONetworkController::kChecksumUDPIPv6) != 0 && payloadLen >= 8U) {
+                l4[6] = 0;
+                l4[7] = 0;
+                uint16_t csum = rtlOnesCompChecksum(l4, payloadLen, pseudo);
+                if (csum == 0) {
+                    csum = 0xFFFFU;
+                }
+                l4[6] = static_cast<uint8_t>(csum >> 8);
+                l4[7] = static_cast<uint8_t>(csum & 0xFFU);
+            } else if (nextHdr == 6U && (csumDemand & IONetworkController::kChecksumTCPIPv6) != 0 && payloadLen >= 20U) {
+                l4[16] = 0;
+                l4[17] = 0;
+                const uint16_t csum = rtlOnesCompChecksum(l4, payloadLen, pseudo);
+                l4[16] = static_cast<uint8_t>(csum >> 8);
+                l4[17] = static_cast<uint8_t>(csum & 0xFFU);
+            }
+        }
+        csumDemand = 0;
+    }
+}
+
+} // anonymous namespace
+
+
 RTLDmaRing::~RTLDmaRing() {
     cleanup();
 }
@@ -357,6 +472,12 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
 
     // Linearize mbuf chain into IOMMU-mapped buffer (zero raw physical address usage)
     mbuf_copydata(m, 0, rawLen, dstVirt);
+
+    // Fix Realtek short-frame (< 64B) hardware checksum/padding erratum in software
+    if (rawLen < 64U && csumDemand != 0 && (tsoFlags == 0 || tsoMss == 0)) {
+        rtlCompleteShortFrameChecksum(dstVirt, rawLen, csumDemand);
+    }
+
     if (txLen > rawLen) {
         bzero(dstVirt + rawLen, txLen - rawLen);
     }
@@ -510,6 +631,8 @@ uint32_t RTLDmaRing::pollRx(RTLWireDriver *driver,
 
     uint32_t processed = 0;
     uint32_t queued    = 0;
+    uint64_t rxBytes   = 0;
+    uint64_t rxErrors  = 0;
 
     while (processed < budget) {
         const uint32_t idx = fRxIndex;
@@ -563,14 +686,21 @@ uint32_t RTLDmaRing::pollRx(RTLWireDriver *driver,
 
                 netif->inputPacket(m, pktLen, IONetworkInterface::kInputOptionQueuePacket);
                 ++queued;
+                rxBytes += pktLen;
                 if (netStats) {
                     netStats->inputPackets++;
                 }
-            } else if (netStats) {
+            } else {
+                ++rxErrors;
+                if (netStats) {
+                    netStats->inputErrors++;
+                }
+            }
+        } else {
+            ++rxErrors;
+            if (netStats) {
                 netStats->inputErrors++;
             }
-        } else if (netStats) {
-            netStats->inputErrors++;
         }
 
         // Immediately re-arm Rx descriptor for hardware
@@ -589,6 +719,9 @@ uint32_t RTLDmaRing::pollRx(RTLWireDriver *driver,
 
     if (queued > 0) {
         netif->flushInputQueue();
+    }
+    if (queued > 0 || rxErrors > 0) {
+        driver->recordRxIfnetStats(queued, rxBytes, rxErrors);
     }
 
     return processed;

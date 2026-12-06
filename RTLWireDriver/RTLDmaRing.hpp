@@ -22,13 +22,13 @@ class RTLWireDriver;
 
 class RTLDmaRing {
 public:
-    static constexpr uint32_t kTxDescCount      = 256U;
-    static constexpr uint32_t kRxDescCount      = 256U;
+    static constexpr uint32_t kTxDescCount      = 512U;
+    static constexpr uint32_t kRxDescCount      = 512U;
     static constexpr uint32_t kTxDescMask       = kTxDescCount - 1U;
     static constexpr uint32_t kRxDescMask       = kRxDescCount - 1U;
     static constexpr uint32_t kTxNormalBufSize  = 2048U;
     static constexpr uint32_t kTxLargeBufSize   = 65536U;
-    static constexpr uint32_t kTxLargePoolCount = 16U;
+    static constexpr uint32_t kTxLargePoolCount = 64U;
     static constexpr uint32_t kMaxLargeSegs     = 20U;
     static constexpr uint32_t kRxStdBufSize     = 2048U;
     static constexpr uint32_t kRxJumboBufSize   = 9216U;
@@ -72,7 +72,7 @@ public:
     uint32_t pollRx(RTLWireDriver *driver,
                     IOEthernetInterface *netif,
                     IONetworkStats *netStats,
-                    uint32_t budget = 64U);
+                    uint32_t budget = 128U);
 
 private:
     struct DmaBuffer {
