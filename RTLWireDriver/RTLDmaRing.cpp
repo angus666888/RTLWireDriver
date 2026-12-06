@@ -376,10 +376,12 @@ void RTLDmaRing::resetRings() {
 // ============================================================================
 
 int8_t RTLDmaRing::acquireLargeTxBuffer() {
-    for (uint32_t i = 0; i < kTxLargePoolCount; ++i) {
-        if (!fTxLarge[i].inUse) {
-            fTxLarge[i].inUse = true;
-            return static_cast<int8_t>(i);
+    for (uint32_t step = 0; step < kTxLargePoolCount; ++step) {
+        const uint32_t idx = (fTxLargeNext + step) % kTxLargePoolCount;
+        if (!fTxLarge[idx].inUse) {
+            fTxLarge[idx].inUse = true;
+            fTxLargeNext = (idx + 1U) % kTxLargePoolCount;
+            return static_cast<int8_t>(idx);
         }
     }
     return -1;
@@ -444,7 +446,11 @@ UInt32 RTLDmaRing::transmitPacket(mbuf_t m,
     if (useLarge) {
         largeIdx = acquireLargeTxBuffer();
         if (largeIdx < 0) {
-            return kIOReturnOutputStall;
+            reclaimTx();
+            largeIdx = acquireLargeTxBuffer();
+            if (largeIdx < 0) {
+                return kIOReturnOutputStall;
+            }
         }
         auto &lbuf = fTxLarge[static_cast<uint32_t>(largeIdx)];
         dstVirt = lbuf.virt;

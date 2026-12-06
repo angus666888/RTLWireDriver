@@ -127,6 +127,7 @@ private:
     uint32_t fTxBusyCount  { 0 };
     uint64_t fTxReclaimSeq { 0 };
     uint32_t fRxIndex     { 0 };
+    uint32_t fTxLargeNext { 0 };
     uint32_t fRxBufSize   { kRxStdBufSize };
     bool     fDebugLog    { false };
 };

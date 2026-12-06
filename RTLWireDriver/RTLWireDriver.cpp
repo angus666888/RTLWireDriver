@@ -933,7 +933,9 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
     // packets arriving between ackInterruptStatus() and unmasking IntrMask.
     uint32_t status = __atomic_exchange_n(&self->fPendingIntrStatus, 0U, __ATOMIC_ACQ_REL);
 
-    for (uint32_t pass = 0; pass < 16U; ++pass) {
+    IOOutputQueue *queue = self->getOutputQueue();
+
+    for (uint32_t pass = 0; pass < 4U; ++pass) {
         const uint32_t liveStatus = self->fHal.readInterruptStatus();
         if (liveStatus != 0xFFFFFFFFU) {
             status |= (liveStatus & self->fIntrMask);
@@ -950,19 +952,22 @@ void RTLWireDriver::interruptOccurred(OSObject *owner, IOInterruptEventSource *s
             return;
         }
 
-        if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
-                       RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
-            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 128U);
+        // Prioritize Tx reclamation & output queue servicing on every pass so heavy
+        // multi-stream Rx floods never starve Tx under bidirectional (BIDIR) load.
+        self->fDmaRing.reclaimTx();
+        if (queue && queue->getSize() > 0) {
+            queue->service();
         }
 
-        if ((status & (RTLBits::IntrTxOK | RTLBits::IntrTxErr)) != 0) {
-            const uint32_t reclaimed = self->fDmaRing.reclaimTx();
-            if (reclaimed > 0) {
-                if (IOOutputQueue *queue = self->getOutputQueue()) {
-                    queue->service();
-                }
-            }
+        if ((status & (RTLBits::IntrRxOK | RTLBits::IntrRxErr |
+                       RTLBits::IntrRxOverflow | RTLBits::IntrRxFIFOOver)) != 0) {
+            self->fDmaRing.pollRx(self, self->fNetif, self->fNetStats, 64U);
+        }
 
+        // Service any newly queued TCP ACKs / bidirectional Tx packets immediately
+        if (queue && queue->getSize() > 0) {
+            self->fDmaRing.reclaimTx();
+            queue->service();
         }
 
         if ((status & RTLBits::IntrLinkChg) != 0) {

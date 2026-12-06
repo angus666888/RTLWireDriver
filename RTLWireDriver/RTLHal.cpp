@@ -475,12 +475,12 @@ void RTLHal::configureJumbo(uint32_t mtu) {
     if (rtlIs8125Family(fMacVersion)) {
         // 8125/8126: MTPS at 0x03EC in units of 128 bytes (0x3F = unlimited / 9K+)
         if (fMmioLength > RTLReg::MaxTxPacketSize_8125) {
-            write8(RTLReg::MaxTxPacketSize_8125, isJumbo ? 0x3FU : 0x27U);
+            write8(RTLReg::MaxTxPacketSize_8125, 0x3FU);
         }
-        write8(RTLReg::MaxTxPacketSize, isJumbo ? 0x3FU : 0x27U);
+        write8(RTLReg::MaxTxPacketSize, 0x3FU);
     } else {
         // 8168/810x: MaxTxPacketSize (0xEC) in units of 128 bytes
-        write8(RTLReg::MaxTxPacketSize, isJumbo ? 0x3FU : 0x27U);
+        write8(RTLReg::MaxTxPacketSize, 0x3FU);
         uint8_t cfg3 = read8(RTLReg::Config3);
         uint8_t cfg4 = read8(RTLReg::Config4);
         if (isJumbo) {
@@ -503,8 +503,8 @@ void RTLHal::configureInterruptCoalescing() {
         write16(RTLReg::IntMitiV2_0_Rx, 0x0024U);
         write16(RTLReg::IntMitiV2_0_Tx, 0x0024U);
     } else {
-        // 8168/810x: disable aggressive IntrMitigate (matches Linux r8169 default)
-        // so single-packet DHCP/ARP/ACK frames deliver immediately without stalling.
+        // 8168/810x: zero artificial coalescing delay (matches Linux r8169 default)
+        // to maximize multi-stream TSO upload & BIDIR throughput.
         write16(RTLReg::IntrMitigate, 0x0000U);
     }
 }
@@ -895,6 +895,13 @@ void RTLHal::probePciExpressCap() {
     const uint32_t linkCap = fPciDevice->configRead32(static_cast<UInt8>(fPcieCapOffset + RTLBits::PcieCapLinkCap));
     fPcieAspmL1Capable = (linkCap & RTLBits::PcieLinkCap_AspmL1) != 0;
     fPcieClkPmCapable  = (linkCap & RTLBits::PcieLinkCap_ClkPm) != 0;
+
+    // Bump PCIe Max Read Request Size (DevCtrl +0x08 bits [14:12]) to 4096B (0x5)
+    // matching Linux r8169 pcie_set_readrq(pdev, 4096) for high-throughput TSO DMA.
+    const UInt8 devCtrlOff = static_cast<UInt8>(fPcieCapOffset + 0x08U);
+    uint16_t devCtrl = fPciDevice->configRead16(devCtrlOff);
+    devCtrl = static_cast<uint16_t>((devCtrl & ~0x7000U) | 0x5000U);
+    fPciDevice->configWrite16(devCtrlOff, devCtrl);
 }
 
 void RTLHal::enableExitL1() {
