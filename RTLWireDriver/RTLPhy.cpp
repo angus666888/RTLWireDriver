@@ -128,12 +128,14 @@ void RTLPhy::powerUp() {
         return;
     }
 
-    // Wake internal PHY from power-down / isolate state
-    if (rtlHasGphyOcp(fHal->getMacVersion())) {
-        // Ensure GPHY OCP is on standard page 0
+    // Ensure PHY is on standard register page 0 (both GPHY OCP 8168G+/8125/8126
+    // and legacy PHYAR 8168C..F/8411 where BIOS/Windows may leave an extended page active).
+    if (rtlHasGphyOcp(fHal->getMacVersion()) ||
+        static_cast<uint8_t>(fHal->getMacVersion()) >= static_cast<uint8_t>(RTLMacVersion::MAC_VER_19)) {
         phyWrite(RTLMii::PAGE_SELECT, 0x0000);
     }
 
+    // Wake internal PHY from power-down / isolate state
     phyModify(RTLMii::BMCR, RTLMii::BMCR_PDOWN | RTLMii::BMCR_ISOLATE, 0);
     IOSleep(10);
 }
@@ -218,10 +220,19 @@ void RTLPhy::configureMedium(RTLMediumIndex medium) {
     const RTLMacVersion ver = fHal->getMacVersion();
     const uint32_t maxSpeed = fHal->getMaxSpeedMbps();
 
+    // Ensure standard page 0 is selected before accessing MII AN registers
+    if (rtlHasGphyOcp(ver) ||
+        static_cast<uint8_t>(ver) >= static_cast<uint8_t>(RTLMacVersion::MAC_VER_19)) {
+        phyWrite(RTLMii::PAGE_SELECT, 0x0000);
+    }
+
     uint16_t adv100  = RTLMii::ADV_CSMA | RTLMii::ADV_PAUSE_CAP | RTLMii::ADV_PAUSE_ASYM;
     uint16_t adv1000 = 0;
     uint16_t advMultiG = 0;
     uint16_t bmcr    = RTLMii::BMCR_ANENABLE | RTLMii::BMCR_ANRESTART;
+    if (maxSpeed >= 1000) {
+        bmcr |= RTLMii::BMCR_SPEED1000 | RTLMii::BMCR_FULLDPLX;
+    }
 
     switch (medium) {
         case kRTLMedium10Half:
@@ -267,6 +278,26 @@ void RTLPhy::configureMedium(RTLMediumIndex medium) {
             break;
     }
 
+    // Snapshot pre-existing advertisement & link state BEFORE modifying registers.
+    // On many 8168 boards, BIOS/UEFI/WoL standby leaves the PHY linked at 10/100M
+    // with BMCR_ANENABLE=1 but CTRL1000=0 (speed-down). We must ONLY skip ANRESTART
+    // if the link is already UP at full maxSpeed AND advertisements already match!
+    uint16_t oldAdv100 = 0;
+    uint16_t oldAdv1000 = 0;
+    uint16_t oldAdvMultiG = 0;
+    uint16_t curBmcr = 0;
+    const uint32_t curSpeed = fHal->readLinkSpeedMbps();
+    const bool adv100Match = phyRead(RTLMii::ADVERTISE, oldAdv100) && (oldAdv100 == adv100);
+    const bool adv1000Match = (maxSpeed < 1000) ||
+                              (phyRead(RTLMii::CTRL1000, oldAdv1000) &&
+                               ((oldAdv1000 & (RTLMii::ADV_1000FULL | RTLMii::ADV_1000HALF)) == adv1000));
+    bool advMultiGMatch = true;
+    if (rtlIs8125Family(ver)) {
+        const uint16_t multiGMask = RTLMii::ADV_2500FULL_MMD | RTLMii::ADV_5000FULL_MMD;
+        advMultiGMatch = fHal->gphyOcpRead(RTLMii::GPHY_OCP_MULTIG, oldAdvMultiG) &&
+                         ((oldAdvMultiG & multiGMask) == advMultiG);
+    }
+
     // Apply EEE setting prior to restarting auto-negotiation
     configureEee(fConfig.enableEEE);
 
@@ -286,15 +317,20 @@ void RTLPhy::configureMedium(RTLMediumIndex medium) {
                             advMultiG);
     }
 
-    // Avoid dropping an already-established cold-boot Auto-Neg link unless needed
-    uint16_t curBmcr = 0;
-    const bool alreadyAutoUp = (medium == kRTLMediumAuto) &&
-                               fHal->isLinkUp() &&
-                               phyRead(RTLMii::BMCR, curBmcr) &&
-                               ((curBmcr & RTLMii::BMCR_ANENABLE) != 0);
-    if (!alreadyAutoUp) {
+    // Only skip ANRESTART when already linked at full maxSpeed with identical advertisements
+    const bool alreadyOptimalAutoUp = (medium == kRTLMediumAuto) &&
+                                      fHal->isLinkUp() &&
+                                      (curSpeed >= maxSpeed) &&
+                                      adv100Match &&
+                                      adv1000Match &&
+                                      advMultiGMatch &&
+                                      phyRead(RTLMii::BMCR, curBmcr) &&
+                                      ((curBmcr & RTLMii::BMCR_ANENABLE) != 0);
+    if (!alreadyOptimalAutoUp) {
         phyWrite(RTLMii::BMCR, bmcr);
     }
-    RTL_DBG(fConfig.debugLog, "PHY medium=%u configured (adv100=0x%04x adv1000=0x%04x advMG=0x%04x)",
-            static_cast<unsigned>(medium), adv100, adv1000, advMultiG);
+    RTL_DBG(fConfig.debugLog,
+            "PHY medium=%u configured (curSpeed=%uMbps adv100=0x%04x adv1000=0x%04x advMG=0x%04x restart=%u)",
+            static_cast<unsigned>(medium), curSpeed, adv100, adv1000, advMultiG,
+            alreadyOptimalAutoUp ? 0U : 1U);
 }

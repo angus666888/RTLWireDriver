@@ -468,7 +468,6 @@ bool RTLWireDriver::bringUpHardware() {
     fHal.setAspmClkReqEnable(fConfig.enableASPM, useClkPm);
     setProperty("RTLASPMActive", fHal.isAspmActive());
     setProperty("RTLClkPMActive", fHal.isClkPmActive());
-    setProperty("RTLClkPMActive", fHal.isClkPmActive());
 
     // 9. Enable full interrupt mask (Rx/Tx/Link/Error)
     fIntrMask = fHal.getDefaultInterruptMask();
@@ -1062,6 +1061,7 @@ void RTLWireDriver::updateLinkStatus() {
         fHal.setAspmClkReqEnable(fConfig.enableASPM, true);
         setProperty("RTLASPMActive", fHal.isAspmActive());
         setProperty("RTLClkPMActive", fHal.isClkPmActive());
+        setProperty("RTLLinkSpeedMbps", 0ULL, 32);
         setLinkStatus(kIONetworkLinkValid);
         return;
     }
@@ -1089,6 +1089,7 @@ void RTLWireDriver::updateLinkStatus() {
     fHal.setAspmClkReqEnable(fConfig.enableASPM, fConfig.enableClkPM);
     setProperty("RTLASPMActive", fHal.isAspmActive());
     setProperty("RTLClkPMActive", fHal.isClkPmActive());
+    setProperty("RTLLinkSpeedMbps", static_cast<unsigned long long>(speedMbps), 32);
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
                   activeMedium,
                   static_cast<UInt64>(speedMbps) * 1000000ULL);
