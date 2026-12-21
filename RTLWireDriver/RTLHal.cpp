@@ -499,14 +499,16 @@ void RTLHal::configureDmaRegisters(uint64_t txRingIova, uint64_t rxRingIova, uin
     }
     write32(RTLReg::TxConfig, txCfg);
 
-    // 8. RxConfig: unlimited DMA burst + no FIFO threshold + unicast/broadcast/multicast
-    uint32_t rxCfg = RTLBits::RxCfg_FifoThreshNone |
-                     RTLBits::RxCfg_DmaUnlimited |
+    // 8. RxConfig: unlimited DMA burst + unicast/broadcast/multicast
+    //    On 8125/8126, bits [15:14] are RX128_INT_EN | RX_MULTI_EN (do not set bit 13 from 8168 FifoThreshNone).
+    uint32_t rxCfg = RTLBits::RxCfg_DmaUnlimited |
                      RTLBits::RxCfg_AcceptBroadcast |
                      RTLBits::RxCfg_AcceptMulticast |
                      RTLBits::RxCfg_AcceptMyPhys;
     if (rtlIs8125Family(fMacVersion)) {
         rxCfg |= RTLBits::RxCfg_FetchDflt8125 | RTLBits::RxCfg_Rx128IntEn | RTLBits::RxCfg_RxMultiEn;
+    } else {
+        rxCfg |= RTLBits::RxCfg_FifoThreshNone;
     }
     write32(RTLReg::RxConfig, rxCfg);
     pciCommit();

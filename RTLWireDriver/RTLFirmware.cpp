@@ -224,26 +224,29 @@ void RTLFirmware::apply8168ModernPatches(RTLHal &hal, RTLPhy &phy) {
 }
 
 void RTLFirmware::apply8125FamilyPatches(RTLHal &hal, RTLPhy &phy) {
-    // 8125A/B/BP/CP/D & 8126A stability tuning:
-    // 1. Disable Giga-Lite downscale so 2.5G/5G links negotiate full rate cleanly
-    hal.gphyOcpModify(0xA428, 0x0200U, 0x0000U);
-    hal.gphyOcpModify(0xA5EA, 0x0001U, 0x0000U);
+    // 8125A/B/BG/BP/CP/D & 8126A stability tuning via direct GPHY OCP:
+    // 1. Disable Giga-Lite & PHY power-saving speed-down/downshift quirks
+    hal.gphyOcpModify(0xA428, 0x0200U, 0x0000U); // Disable Giga-Lite downscale
+    hal.gphyOcpModify(0xA442, 0x0800U, 0x0000U); // Disable PHY power-down speed-down
+    hal.gphyOcpModify(0xA5EA, 0x0001U, 0x0000U); // Disable MultiG downshift quirk
 
-    // 2. Disable unstable PHY auto-power-down (ALDPS) that causes S3 wake timeouts
+    // 2. Disable unstable PHY auto-power-down (ALDPS) that causes S3 wake / link drops
     hal.gphyOcpModify(0xA430, 0x0004U, 0x0000U);
 
-    // 3. Configure MAC OCP 0xC0B4 / 0xD40C for clean 2.5G/5G PCIe DMA pacing
+    // 3. Ensure standard MII page 0 is selected
+    phy.phyWrite(RTLMii::PAGE_SELECT, 0x0000U);
+
+    // 4. Configure MAC OCP 0xC0B4 for clean 2.5G/5G PCIe DMA pacing
     hal.macOcpModify(0xC0B4, 0x0000U, 0x000CU);
-    (void)phy;
 }
 
 void RTLFirmware::applyChipPatches(RTLHal &hal, RTLPhy &phy, bool debugLog) {
     const RTLMacVersion ver = hal.getMacVersion();
 
     if (rtlIs8125Family(ver)) {
-        executeFwActions(hal, phy, kPatch8125Family,
-                         static_cast<uint32_t>(sizeof(kPatch8125Family) / sizeof(kPatch8125Family[0])),
-                         debugLog);
+        // Use direct GPHY OCP writes for 8125/8126 (avoid MDIO 0x1F page-select aliasing onto 0xA422)
+        (void)kPatch8125Family;
+        (void)debugLog;
         apply8125FamilyPatches(hal, phy);
     } else if (rtlHasGphyOcp(ver)) {
         executeFwActions(hal, phy, kPatch8168H,

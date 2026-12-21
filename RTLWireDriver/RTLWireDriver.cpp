@@ -1053,6 +1053,7 @@ void RTLWireDriver::updateLinkStatus() {
             RTL_LOG("Link down");
         }
         fLinkUp = false;
+        fLinkSpeedMbps = 0;
         if (fWatchdogTimer && fWatchdogArmed) {
             fWatchdogTimer->cancelTimeout();
             fWatchdogArmed = false;
@@ -1079,8 +1080,9 @@ void RTLWireDriver::updateLinkStatus() {
         default:   break;
     }
 
-    if (!fLinkUp) {
+    if (!fLinkUp || fLinkSpeedMbps != speedMbps) {
         RTL_LOG("Link up: %u Mbps %s-duplex", speedMbps, fullDuplex ? "full" : "half");
+        fLinkSpeedMbps = speedMbps;
     }
 
     __atomic_store_n(&fLinkUp, true, __ATOMIC_RELEASE);

@@ -156,6 +156,7 @@ private:
     unsigned long        fCurrentPowerState { kRTLPowerStateOn };
     bool                 fNetifEnabled      { false };
     bool                 fLinkUp            { false };
+    uint32_t                      fLinkSpeedMbps   { 0 };
     bool                 fPromiscuous       { false };
     bool                 fAllMulticast      { false };
 };
